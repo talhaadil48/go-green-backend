@@ -59,6 +59,11 @@ router = APIRouter(
     dependencies=[Depends(get_current_user)]  # ALL routes protected by default
 )
 
+public_router = APIRouter(
+    prefix="/api",
+    tags=["public-signing"]
+)
+
 # -------------------------------------------------------------------
 # ENDPOINTS
 # -------------------------------------------------------------------
@@ -299,6 +304,8 @@ async def get_rental_agreements_by_claim(claim_id: str) -> Dict[str, Any]:
                 "message": "No rental agreements found for this claim"
             }
 
+        signing_statuses = queries.get_signing_statuses_for_claim(claim_id)
+
         # Return list of agreements with basic info
         return {
             "claim_id": claim_id,
@@ -310,8 +317,10 @@ async def get_rental_agreements_by_claim(claim_id: str) -> Dict[str, Any]:
                     "hire_vehicle_reg": r.get("hire_vehicle_reg", ""),
                     "hirer_name": r.get("hirer_name", ""),
                     "total_cost": r.get("total_cost"),
-                    "user_name" : r.get("user_name", "")
-                
+                    "user_name" : r.get("user_name", ""),
+                    "signing_status": signing_statuses.get(
+                        r["rental_agreement_id"], {"status": "not_sent"}
+                    ),
                 }
                 for r in results
             ],
@@ -460,7 +469,8 @@ async def get_rental_agreement(
         "change_vehicle_history": result.get("change_vehicle_history", ""),
 
         "hire_vehicle_miles_out": result.get("hire_vehicle_miles_out", ""),
-        "hire_vehicle_miles_in": result.get("hire_vehicle_miles_in", "")
+        "hire_vehicle_miles_in": result.get("hire_vehicle_miles_in", ""),
+        "signing_status": queries.get_signing_status_for_agreement(rental_agreement_id),
     }
 
     return response
@@ -2411,6 +2421,19 @@ async def create_offer(data: OfferCreate):
         "success": True,
         "message": "Offer created"
     }
+
+
+@public_router.get("/public/sign/rental-agreement/{token}")
+async def get_public_rental_agreement_for_signing(token: str) -> Dict[str, Any]:
+    """Public endpoint for clients opening a remote signing link."""
+    conn = DBConnection.get_connection()
+    queries = Queries(conn)
+
+    payload = queries.get_public_signing_payload(token)
+    if not payload:
+        raise HTTPException(status_code=404, detail="Signing link not found or invalid")
+
+    return payload
 
 
 

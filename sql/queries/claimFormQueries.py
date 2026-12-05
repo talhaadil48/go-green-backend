@@ -4357,3 +4357,375 @@ class ClaimFormQueries:
         except Exception as e:
             self.conn.rollback()
             raise e
+
+    # ==================== REMOTE SIGNING TOKENS ====================
+
+    def _format_signing_status(self, row: dict | None) -> dict:
+        """Compute effective signing status and remaining time from a signing_tokens row."""
+        if not row:
+            return {"status": "not_sent"}
+
+        now = datetime.now(timezone.utc)
+        expires_at = row.get("expires_at")
+        if expires_at and expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+
+        status = row.get("status", "pending")
+        days_remaining = 0
+        hours_remaining = 0
+
+        if status == "pending" and expires_at:
+            diff = expires_at - now
+            total_seconds = diff.total_seconds()
+            if total_seconds <= 0:
+                status = "expired"
+            else:
+                days_remaining = int(total_seconds // 86400)
+                hours_remaining = max(1, int(total_seconds // 3600))
+
+        sent_at = row.get("sent_at")
+        signed_at = row.get("signed_at")
+
+        return {
+            "status": status,
+            "token": str(row["token"]) if row.get("token") else None,
+            "client_email": row.get("client_email"),
+            "sent_by": row.get("sent_by"),
+            "required_signatures": row.get("required_signatures") or [],
+            "sent_at": sent_at.isoformat() if sent_at else None,
+            "expires_at": expires_at.isoformat() if expires_at else None,
+            "signed_at": signed_at.isoformat() if signed_at else None,
+            "days_remaining": days_remaining,
+            "hours_remaining": hours_remaining,
+        }
+
+    def create_signing_token(
+        self,
+        claim_id: str,
+        rental_agreement_id: int,
+        client_email: str | None = None,
+        sent_by: str | None = None,
+        expiry_days: int = 7,
+        required_signatures: list[str] | None = None,
+    ) -> dict:
+        """Revoke any pending token for the agreement and create a fresh signing token."""
+        allowed_sigs = [
+            "hirer_signature_insurance",
+            "declaration_signature",
+            "liability_signature",
+        ]
+        def _is_valid_sig_key(key: str) -> bool:
+            if key in allowed_sigs:
+                return True
+            if key.startswith("car_signature:"):
+                idx_part = key.split(":", 1)[1]
+                return idx_part.isdigit()
+            return False
+
+        sigs = [s for s in (required_signatures or allowed_sigs) if _is_valid_sig_key(s)]
+        if not sigs:
+            sigs = allowed_sigs
+
+        try:
+            with self.conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE signing_tokens
+                    SET status = 'revoked'
+                    WHERE rental_agreement_id = %s AND status = 'pending';
+                    """,
+                    (rental_agreement_id,),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO signing_tokens (
+                        claim_id, rental_agreement_id, client_email, sent_by,
+                        status, required_signatures, expires_at
+                    )
+                    VALUES (
+                        %s, %s, %s, %s,
+                        'pending', %s::jsonb, NOW() + (%s || ' days')::interval
+                    )
+                    RETURNING *;
+                    """,
+                    (
+                        claim_id,
+                        rental_agreement_id,
+                        client_email,
+                        sent_by,
+                        json.dumps(sigs),
+                        str(max(1, min(30, int(expiry_days)))),
+                    ),
+                )
+                row = cur.fetchone()
+                cols = [desc[0] for desc in cur.description]
+                record = dict(zip(cols, row)) if not isinstance(row, dict) else row
+            self.conn.commit()
+            return self._format_signing_status(record)
+        except Exception as e:
+            self.conn.rollback()
+            raise e
+
+    def get_signing_status_for_agreement(self, rental_agreement_id: int) -> dict:
+        """Get the latest signing status for a single rental agreement."""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT * FROM signing_tokens
+                WHERE rental_agreement_id = %s
+                ORDER BY created_at DESC
+                LIMIT 1;
+                """,
+                (rental_agreement_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return {"status": "not_sent"}
+            cols = [desc[0] for desc in cur.description]
+            record = dict(zip(cols, row)) if not isinstance(row, dict) else row
+            return self._format_signing_status(record)
+
+    def get_signing_statuses_for_claim(self, claim_id: str) -> dict[int, dict]:
+        """Get the latest signing status for all rental agreements in a claim."""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT DISTINCT ON (rental_agreement_id) *
+                FROM signing_tokens
+                WHERE claim_id = %s
+                ORDER BY rental_agreement_id, created_at DESC;
+                """,
+                (claim_id,),
+            )
+            rows = cur.fetchall()
+            if not rows:
+                return {}
+            cols = [desc[0] for desc in cur.description]
+            statuses = {}
+            for row in rows:
+                record = dict(zip(cols, row)) if not isinstance(row, dict) else row
+                statuses[record["rental_agreement_id"]] = self._format_signing_status(record)
+            return statuses
+
+    def revoke_signing_token(self, rental_agreement_id: int) -> bool:
+        """Revoke any pending signing link for a rental agreement."""
+        try:
+            with self.conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE signing_tokens
+                    SET status = 'revoked'
+                    WHERE rental_agreement_id = %s AND status = 'pending';
+                    """,
+                    (rental_agreement_id,),
+                )
+                updated = cur.rowcount > 0
+            self.conn.commit()
+            return updated
+        except Exception as e:
+            self.conn.rollback()
+            raise e
+
+    def get_public_signing_payload(self, token: str) -> dict | None:
+        """Validate token and return safe read-only rental agreement details for client signing."""
+        with self.conn.cursor() as cur:
+            try:
+                cur.execute(
+                    """
+                    SELECT * FROM signing_tokens
+                    WHERE token::text = %s
+                    LIMIT 1;
+                    """,
+                    (token,),
+                )
+            except Exception:
+                return None
+
+            tok_row = cur.fetchone()
+            if not tok_row:
+                return None
+            tok_cols = [desc[0] for desc in cur.description]
+            tok_record = dict(zip(tok_cols, tok_row)) if not isinstance(tok_row, dict) else tok_row
+            signing_status = self._format_signing_status(tok_record)
+
+            cur.execute(
+                """
+                SELECT
+                    rental_agreement_id, claim_id, valid_from, valid_till,
+                    hirer_name, title, permanent_address,
+                    additional_driver_name, licence_no,
+                    daily_rate, policy_excess, deposit, refuelling_charge,
+                    insurance_company, policy_no, insurance_dates, own_insurance_confirm,
+                    hire_vehicle_reg, hire_vehicle_make, hire_vehicle_model, hire_vehicle_group,
+                    hire_vehicle_date_out, hire_vehicle_date_in, hire_vehicle_rate_per_day,
+                    total_cost, vat,
+                    hirer_signature_terms, hirer_signature_insurance,
+                    declaration_signature, liability_signature, company_signature,
+                    change_vehicle_history
+                FROM rental_agreements
+                WHERE rental_agreement_id = %s;
+                """,
+                (tok_record["rental_agreement_id"],),
+            )
+            ra_row = cur.fetchone()
+            if not ra_row:
+                return None
+            ra_cols = [desc[0] for desc in cur.description]
+            ra_record = dict(zip(ra_cols, ra_row)) if not isinstance(ra_row, dict) else ra_row
+
+            for k, v in list(ra_record.items()):
+                if isinstance(v, (date, datetime)):
+                    ra_record[k] = v.isoformat()
+                elif isinstance(v, Decimal):
+                    ra_record[k] = str(v)
+
+            return {
+                "signing_status": signing_status,
+                "agreement": ra_record,
+            }
+
+    def complete_public_signing(self, token: str, signatures: dict) -> dict:
+        """Save client signatures for a valid pending token, mark token signed, and notify staff."""
+        allowed_sigs = {
+            "hirer_signature_insurance",
+            "declaration_signature",
+            "liability_signature",
+        }
+        try:
+            with self.conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT * FROM signing_tokens
+                    WHERE token::text = %s
+                    FOR UPDATE;
+                    """,
+                    (token,),
+                )
+                tok_row = cur.fetchone()
+                if not tok_row:
+                    raise HTTPException(status_code=404, detail="Signing link not found")
+                tok_cols = [desc[0] for desc in cur.description]
+                tok_record = dict(zip(tok_cols, tok_row)) if not isinstance(tok_row, dict) else tok_row
+
+                formatted = self._format_signing_status(tok_record)
+                if formatted["status"] == "signed":
+                    raise HTTPException(status_code=400, detail="This agreement has already been signed")
+                if formatted["status"] == "revoked":
+                    raise HTTPException(status_code=410, detail="This signing link has been revoked")
+                if formatted["status"] == "expired":
+                    cur.execute(
+                        "UPDATE signing_tokens SET status = 'expired' WHERE id = %s;",
+                        (tok_record["id"],),
+                    )
+                    self.conn.commit()
+                    raise HTTPException(status_code=410, detail="This signing link has expired")
+
+                updates = {k: v for k, v in signatures.items() if k in allowed_sigs and v}
+                car_sig_updates = {}
+                for k, v in signatures.items():
+                    if k.startswith("car_signature:") and v:
+                        idx_str = k.split(":", 1)[1]
+                        if idx_str.isdigit():
+                            car_sig_updates[int(idx_str)] = v
+
+                if not updates and not car_sig_updates:
+                    raise HTTPException(status_code=400, detail="At least one signature is required")
+
+                if car_sig_updates:
+                    cur.execute(
+                        "SELECT change_vehicle_history FROM rental_agreements WHERE rental_agreement_id = %s;",
+                        (tok_record["rental_agreement_id"],),
+                    )
+                    cv_row = cur.fetchone()
+                    raw_history = cv_row[0] if cv_row else []
+                    if isinstance(raw_history, str):
+                        try:
+                            raw_history = json.loads(raw_history)
+                        except Exception:
+                            raw_history = []
+                    if not isinstance(raw_history, list):
+                        raw_history = []
+
+                    for idx, sig_url in car_sig_updates.items():
+                        if 0 <= idx < len(raw_history) and isinstance(raw_history[idx], dict):
+                            raw_history[idx]["car_signature"] = sig_url
+
+                    updates["change_vehicle_history"] = json.dumps(raw_history)
+
+                set_clause_parts = []
+                for col in updates.keys():
+                    if col == "change_vehicle_history":
+                        set_clause_parts.append("change_vehicle_history = %(change_vehicle_history)s::jsonb")
+                    else:
+                        set_clause_parts.append(f"{col} = %({col})s")
+                set_clause = ", ".join(set_clause_parts)
+                params = {**updates, "rental_agreement_id": tok_record["rental_agreement_id"]}
+                cur.execute(
+                    f"""
+                    UPDATE rental_agreements
+                    SET {set_clause}
+                    WHERE rental_agreement_id = %(rental_agreement_id)s;
+                    """,
+                    params,
+                )
+
+                cur.execute(
+                    """
+                    UPDATE signing_tokens
+                    SET status = 'signed', signed_at = NOW()
+                    WHERE id = %s
+                    RETURNING *;
+                    """,
+                    (tok_record["id"],),
+                )
+                updated_tok = cur.fetchone()
+                updated_record = dict(zip(tok_cols, updated_tok)) if not isinstance(updated_tok, dict) else updated_tok
+
+                current_date = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                cur.execute(
+                    """
+                    INSERT INTO claim_changes_history (claim_id, user_name, date, form, fields)
+                    VALUES (%s, %s, %s, %s, %s);
+                    """,
+                    (
+                        tok_record["claim_id"],
+                        "Client (Remote Sign)",
+                        current_date,
+                        "Rental Agreement",
+                        list(updates.keys()),
+                    ),
+                )
+
+                cur.execute(
+                    """
+                    INSERT INTO notifications (created_by, title, message, type)
+                    VALUES (NULL, %s, %s, %s)
+                    RETURNING id;
+                    """,
+                    (
+                        f"Rental Agreement Signed ({tok_record['claim_id']})",
+                        f"Client signed Rental Agreement #{tok_record['rental_agreement_id']} for claim {tok_record['claim_id']}.",
+                        "signing",
+                    ),
+                )
+                notif_id = cur.fetchone()[0]
+                cur.execute(
+                    """
+                    INSERT INTO user_notifications (notification_id, user_id, is_read)
+                    SELECT %s, id, FALSE FROM users;
+                    """,
+                    (notif_id,),
+                )
+
+            self.conn.commit()
+            return {
+                "success": True,
+                "claim_id": tok_record["claim_id"],
+                "rental_agreement_id": tok_record["rental_agreement_id"],
+                "signing_status": self._format_signing_status(updated_record),
+            }
+        except HTTPException:
+            raise
+        except Exception as e:
+            self.conn.rollback()
+            raise e

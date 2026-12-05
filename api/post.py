@@ -597,3 +597,62 @@ async def broadcast_due_followups():
         raise HTTPException(status_code=500, detail=str(e))
     finally:
         conn.close()
+
+
+@router.post("/rental-agreements/{rental_agreement_id}/create-signing-link")
+async def create_rental_signing_link(rental_agreement_id: int, request: Request) -> Dict[str, Any]:
+    """Generate a remote signing token for a rental agreement."""
+    body = await request.json()
+    claim_id = body.get("claim_id")
+    if not claim_id:
+        raise HTTPException(status_code=400, detail="claim_id is required")
+
+    client_email = body.get("client_email")
+    sent_by = body.get("sent_by", "Staff")
+    expiry_days = int(body.get("expiry_days", 7))
+    required_signatures = body.get("required_signatures")
+
+    conn = DBConnection.get_connection()
+    queries = Queries(conn)
+    try:
+        signing_status = queries.create_signing_token(
+            claim_id=claim_id,
+            rental_agreement_id=rental_agreement_id,
+            client_email=client_email,
+            sent_by=sent_by,
+            expiry_days=expiry_days,
+            required_signatures=required_signatures,
+        )
+        return {
+            "success": True,
+            "signing_status": signing_status,
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/rental-agreements/{rental_agreement_id}/revoke-signing-link")
+async def revoke_rental_signing_link(rental_agreement_id: int) -> Dict[str, Any]:
+    """Revoke any pending remote signing link for a rental agreement."""
+    conn = DBConnection.get_connection()
+    queries = Queries(conn)
+    try:
+        revoked = queries.revoke_signing_token(rental_agreement_id)
+        return {
+            "success": True,
+            "revoked": revoked,
+            "signing_status": queries.get_signing_status_for_agreement(rental_agreement_id),
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/public/sign/rental-agreement/{token}")
+async def submit_public_rental_signatures(token: str, request: Request) -> Dict[str, Any]:
+    """Public endpoint to save client signatures for a valid signing token."""
+    body = await request.json()
+    signatures = body.get("signatures") or {}
+
+    conn = DBConnection.get_connection()
+    queries = Queries(conn)
+    return queries.complete_public_signing(token, signatures)
