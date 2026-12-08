@@ -4704,8 +4704,8 @@ class ClaimFormQueries:
                     """,
                     (
                         f"Rental Agreement Signed ({tok_record['claim_id']})",
-                        f"Client signed Rental Agreement #{tok_record['rental_agreement_id']} for claim {tok_record['claim_id']}.",
-                        "signing",
+                        f"Client signed Rental Agreement for claim {tok_record['claim_id']}.",
+                        "followup",
                     ),
                 )
                 notif_id = cur.fetchone()[0]
@@ -4949,7 +4949,7 @@ class ClaimFormQueries:
                     (
                         f"Storage Form Signed ({tok_record['claim_id']})",
                         f"Client signed Storage & Recovery Form for claim {tok_record['claim_id']}.",
-                        "signing",
+                        "followup",
                     ),
                 )
                 notif_id = cur.fetchone()[0]
