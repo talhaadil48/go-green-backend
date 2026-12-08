@@ -4729,3 +4729,246 @@ class ClaimFormQueries:
         except Exception as e:
             self.conn.rollback()
             raise e
+
+    # ==================== STORAGE FORM REMOTE SIGNING ====================
+
+    def create_storage_signing_token(
+        self,
+        claim_id: str,
+        client_email: str | None = None,
+        sent_by: str | None = None,
+        expiry_days: int = 7,
+    ) -> dict:
+        """Revoke any pending storage signing token for the claim and create a fresh one."""
+        try:
+            with self.conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE signing_tokens
+                    SET status = 'revoked'
+                    WHERE claim_id = %s AND form_type = 'storage_form' AND status = 'pending';
+                    """,
+                    (claim_id,),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO signing_tokens (
+                        claim_id, rental_agreement_id, form_type, client_email, sent_by,
+                        status, required_signatures, expires_at
+                    )
+                    VALUES (
+                        %s, NULL, 'storage_form', %s, %s,
+                        'pending', '["client_signature"]'::jsonb, NOW() + (%s || ' days')::interval
+                    )
+                    RETURNING *;
+                    """,
+                    (
+                        claim_id,
+                        client_email,
+                        sent_by,
+                        str(max(1, min(30, int(expiry_days)))),
+                    ),
+                )
+                row = cur.fetchone()
+                cols = [desc[0] for desc in cur.description]
+                record = dict(zip(cols, row)) if not isinstance(row, dict) else row
+            self.conn.commit()
+            return self._format_signing_status(record)
+        except Exception as e:
+            self.conn.rollback()
+            raise e
+
+    def get_signing_status_for_storage(self, claim_id: str) -> dict:
+        """Get the latest signing status for a claim's storage form."""
+        with self.conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT * FROM signing_tokens
+                WHERE claim_id = %s AND form_type = 'storage_form'
+                ORDER BY created_at DESC
+                LIMIT 1;
+                """,
+                (claim_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return {"status": "not_sent"}
+            cols = [desc[0] for desc in cur.description]
+            record = dict(zip(cols, row)) if not isinstance(row, dict) else row
+            return self._format_signing_status(record)
+
+    def revoke_storage_signing_token(self, claim_id: str) -> bool:
+        """Revoke any pending storage form signing link for a claim."""
+        try:
+            with self.conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE signing_tokens
+                    SET status = 'revoked'
+                    WHERE claim_id = %s AND form_type = 'storage_form' AND status = 'pending';
+                    """,
+                    (claim_id,),
+                )
+                updated = cur.rowcount > 0
+            self.conn.commit()
+            return updated
+        except Exception as e:
+            self.conn.rollback()
+            raise e
+
+    def get_public_storage_signing_payload(self, token: str) -> dict | None:
+        """Validate token and return safe read-only storage form details for client signing."""
+        with self.conn.cursor() as cur:
+            try:
+                cur.execute(
+                    """
+                    SELECT * FROM signing_tokens
+                    WHERE token::text = %s AND form_type = 'storage_form'
+                    LIMIT 1;
+                    """,
+                    (token,),
+                )
+            except Exception:
+                return None
+
+            tok_row = cur.fetchone()
+            if not tok_row:
+                return None
+            tok_cols = [desc[0] for desc in cur.description]
+            tok_record = dict(zip(tok_cols, tok_row)) if not isinstance(tok_row, dict) else tok_row
+            signing_status = self._format_signing_status(tok_record)
+
+            cur.execute(
+                """
+                SELECT
+                    claim_id, name, postcode, address1, address2,
+                    vehicle_make, vehicle_model, registration_number,
+                    date_of_recovery, storage_start_date, storage_end_date,
+                    number_of_days, charges_per_day, total_storage_charge,
+                    recovery_charge, subtotal, vat_amount, invoice_total,
+                    client_date, client_signature, storage_location_key
+                FROM storage_forms
+                WHERE claim_id = %s;
+                """,
+                (tok_record["claim_id"],),
+            )
+            sf_row = cur.fetchone()
+            if not sf_row:
+                return None
+            sf_cols = [desc[0] for desc in cur.description]
+            sf_record = dict(zip(sf_cols, sf_row)) if not isinstance(sf_row, dict) else sf_row
+
+            for k, v in list(sf_record.items()):
+                if isinstance(v, (date, datetime)):
+                    sf_record[k] = v.isoformat()
+                elif isinstance(v, Decimal):
+                    sf_record[k] = str(v)
+
+            return {
+                "signing_status": signing_status,
+                "storage": sf_record,
+            }
+
+    def complete_public_storage_signing(self, token: str, client_signature_url: str) -> dict:
+        """Save client signature on storage_forms for a valid pending token and notify staff."""
+        if not client_signature_url:
+            raise HTTPException(status_code=400, detail="Client signature is required")
+
+        try:
+            with self.conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT * FROM signing_tokens
+                    WHERE token::text = %s AND form_type = 'storage_form'
+                    FOR UPDATE;
+                    """,
+                    (token,),
+                )
+                tok_row = cur.fetchone()
+                if not tok_row:
+                    raise HTTPException(status_code=404, detail="Signing link not found")
+                tok_cols = [desc[0] for desc in cur.description]
+                tok_record = dict(zip(tok_cols, tok_row)) if not isinstance(tok_row, dict) else tok_row
+
+                formatted = self._format_signing_status(tok_record)
+                if formatted["status"] == "signed":
+                    raise HTTPException(status_code=400, detail="This storage form has already been signed")
+                if formatted["status"] == "revoked":
+                    raise HTTPException(status_code=410, detail="This signing link has been revoked")
+                if formatted["status"] == "expired":
+                    cur.execute(
+                        "UPDATE signing_tokens SET status = 'expired' WHERE id = %s;",
+                        (tok_record["id"],),
+                    )
+                    self.conn.commit()
+                    raise HTTPException(status_code=410, detail="This signing link has expired")
+
+                cur.execute(
+                    """
+                    UPDATE storage_forms
+                    SET client_signature = %s,
+                        client_date = COALESCE(client_date, CURRENT_DATE)
+                    WHERE claim_id = %s;
+                    """,
+                    (client_signature_url, tok_record["claim_id"]),
+                )
+
+                cur.execute(
+                    """
+                    UPDATE signing_tokens
+                    SET status = 'signed', signed_at = NOW()
+                    WHERE id = %s
+                    RETURNING *;
+                    """,
+                    (tok_record["id"],),
+                )
+                updated_tok = cur.fetchone()
+                updated_record = dict(zip(tok_cols, updated_tok)) if not isinstance(updated_tok, dict) else updated_tok
+
+                current_date = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                cur.execute(
+                    """
+                    INSERT INTO claim_changes_history (claim_id, user_name, date, form, fields)
+                    VALUES (%s, %s, %s, %s, %s);
+                    """,
+                    (
+                        tok_record["claim_id"],
+                        "Client (Remote Sign)",
+                        current_date,
+                        "Storage Form",
+                        ["client_signature"],
+                    ),
+                )
+
+                cur.execute(
+                    """
+                    INSERT INTO notifications (created_by, title, message, type)
+                    VALUES (NULL, %s, %s, %s)
+                    RETURNING id;
+                    """,
+                    (
+                        f"Storage Form Signed ({tok_record['claim_id']})",
+                        f"Client signed Storage & Recovery Form for claim {tok_record['claim_id']}.",
+                        "signing",
+                    ),
+                )
+                notif_id = cur.fetchone()[0]
+                cur.execute(
+                    """
+                    INSERT INTO user_notifications (notification_id, user_id, is_read)
+                    SELECT %s, id, FALSE FROM users;
+                    """,
+                    (notif_id,),
+                )
+
+            self.conn.commit()
+            return {
+                "success": True,
+                "claim_id": tok_record["claim_id"],
+                "signing_status": self._format_signing_status(updated_record),
+            }
+        except HTTPException:
+            raise
+        except Exception as e:
+            self.conn.rollback()
+            raise e

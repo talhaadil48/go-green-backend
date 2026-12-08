@@ -656,3 +656,55 @@ async def submit_public_rental_signatures(token: str, request: Request) -> Dict[
     conn = DBConnection.get_connection()
     queries = Queries(conn)
     return queries.complete_public_signing(token, signatures)
+
+
+@router.post("/storage-forms/{claim_id}/create-signing-link")
+async def create_storage_signing_link(claim_id: str, request: Request) -> Dict[str, Any]:
+    """Generate a remote signing token for a claim's storage form."""
+    body = await request.json()
+    client_email = body.get("client_email")
+    sent_by = body.get("sent_by", "Staff")
+    expiry_days = int(body.get("expiry_days", 7))
+
+    conn = DBConnection.get_connection()
+    queries = Queries(conn)
+    try:
+        signing_status = queries.create_storage_signing_token(
+            claim_id=claim_id,
+            client_email=client_email,
+            sent_by=sent_by,
+            expiry_days=expiry_days,
+        )
+        return {
+            "success": True,
+            "signing_status": signing_status,
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/storage-forms/{claim_id}/revoke-signing-link")
+async def revoke_storage_signing_link(claim_id: str) -> Dict[str, Any]:
+    """Revoke any pending remote signing link for a storage form."""
+    conn = DBConnection.get_connection()
+    queries = Queries(conn)
+    try:
+        revoked = queries.revoke_storage_signing_token(claim_id)
+        return {
+            "success": True,
+            "revoked": revoked,
+            "signing_status": queries.get_signing_status_for_storage(claim_id),
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/public/sign/storage/{token}")
+async def submit_public_storage_signature(token: str, request: Request) -> Dict[str, Any]:
+    """Public endpoint to save client signature for a valid storage signing token."""
+    body = await request.json()
+    client_signature = body.get("client_signature")
+
+    conn = DBConnection.get_connection()
+    queries = Queries(conn)
+    return queries.complete_public_storage_signing(token, client_signature)

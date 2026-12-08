@@ -271,7 +271,8 @@ async def get_storage_form(claim_id: str) -> Dict[str, Any]:
         "client_signature": result.get("client_signature"),
         "owner_signature": result.get("owner_signature"),
         "claim_id": result["claim_id"],
-        "storage_location_key": result.get("storage_location_key", "") 
+        "storage_location_key": result.get("storage_location_key", ""),
+        "signing_status": queries.get_signing_status_for_storage(claim_id),
     }
 
 
@@ -2430,6 +2431,19 @@ async def get_public_rental_agreement_for_signing(token: str) -> Dict[str, Any]:
     queries = Queries(conn)
 
     payload = queries.get_public_signing_payload(token)
+    if not payload:
+        raise HTTPException(status_code=404, detail="Signing link not found or invalid")
+
+    return payload
+
+
+@public_router.get("/public/sign/storage/{token}")
+async def get_public_storage_form_for_signing(token: str) -> Dict[str, Any]:
+    """Public endpoint for clients opening a remote storage form signing link."""
+    conn = DBConnection.get_connection()
+    queries = Queries(conn)
+
+    payload = queries.get_public_storage_signing_payload(token)
     if not payload:
         raise HTTPException(status_code=404, detail="Signing link not found or invalid")
 
