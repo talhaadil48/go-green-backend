@@ -68,6 +68,24 @@ public_router = APIRouter(
 # ENDPOINTS
 # -------------------------------------------------------------------
 
+@router.get("/accident-claims/check-third-party-reg")
+async def check_third_party_reg(
+    reg: str = Query("", description="Third-party vehicle registration to check"),
+    exclude_claim_id: Optional[str] = Query(None, description="Current claim ID to exclude"),
+) -> Dict[str, Any]:
+    """Check if a third-party vehicle registration matches any existing RTA claims (ignoring whitespace)."""
+    if not reg or not reg.strip():
+        return {"matches": [], "count": 0}
+
+    conn = DBConnection.get_connection()
+    queries = Queries(conn)
+    matches = queries.check_third_party_reg_matches(reg, exclude_claim_id)
+    return {
+        "matches": matches,
+        "count": len(matches),
+    }
+
+
 @router.get("/accident-claims/{claim_id}")
 async def get_accident_claim(claim_id: str) -> Dict[str, Any]:
     conn = DBConnection.get_connection()

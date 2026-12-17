@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 import json
+import re
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from psycopg2 import errors
@@ -4972,3 +4973,51 @@ class ClaimFormQueries:
         except Exception as e:
             self.conn.rollback()
             raise e
+
+    def check_third_party_reg_matches(
+        self,
+        reg_no: str,
+        exclude_claim_id: str | None = None,
+    ) -> list[dict]:
+        """Find all non-deleted RTA claims whose third_party_registration matches reg_no ignoring whitespace and case."""
+        normalized = re.sub(r"\s+", "", reg_no or "").upper()
+        if not normalized:
+            return []
+
+        params: list[Any] = [normalized]
+        exclude_clause = ""
+        if exclude_claim_id and exclude_claim_id.strip():
+            exclude_clause = "AND ac.claim_id <> %s"
+            params.append(exclude_claim_id.strip())
+
+        query = f"""
+            SELECT
+                ac.claim_id,
+                c.claimant_name,
+                c.claim_type,
+                ac.accident_date,
+                ac.third_party_name,
+                ac.third_party_vehicle_make,
+                ac.third_party_vehicle_model,
+                ac.third_party_registration
+            FROM accident_claims ac
+            JOIN claims c ON c.claim_id = ac.claim_id
+            WHERE COALESCE(c.recently_deleted, FALSE) = FALSE
+              AND REGEXP_REPLACE(UPPER(COALESCE(ac.third_party_registration, '')), '\\s+', '', 'g') = %s
+              {exclude_clause}
+            ORDER BY c.claim_start_date DESC NULLS LAST, ac.claim_id DESC;
+        """
+
+        with self.conn.cursor() as cur:
+            cur.execute(query, tuple(params))
+            rows = cur.fetchall()
+            if not rows:
+                return []
+            cols = [desc[0] for desc in cur.description]
+            results = []
+            for row in rows:
+                rec = dict(zip(cols, row)) if not isinstance(row, dict) else dict(row)
+                if isinstance(rec.get("accident_date"), (date, datetime)):
+                    rec["accident_date"] = rec["accident_date"].isoformat()
+                results.append(rec)
+            return results
